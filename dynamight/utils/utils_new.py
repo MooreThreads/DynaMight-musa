@@ -15,7 +15,6 @@ import torch
 import torch.nn as nn
 import torch.fft
 from sklearn.decomposition import PCA
-from tsnecuda import TSNE
 from Bio.PDB import PDBParser, MMCIFParser, PDBIO
 from Bio.PDB.mmcifio import MMCIFIO
 from tqdm import tqdm
@@ -25,6 +24,8 @@ from scipy.special import comb
 from sklearn.neighbors import kneighbors_graph, radius_neighbors_graph
 from scipy.spatial import KDTree
 import os
+from ..musa_math import multiply, absolute_squared, sum_complex
+from ..musa_ops import source_order_scatter, frc_scatter_mean
 
 '-----------------------------------------------------------------------------'
 'CTF and Loss Functions'
@@ -36,7 +37,7 @@ def apply_ctf(x, ctf):
         pass
     else:
         x = torch.fft.fft2(torch.fft.fftshift(x, dim=[-1, -2]), dim=[-1, -2])
-    x0 = torch.multiply(x, ctf)
+    x0 = multiply(x, ctf)
     x0 = torch.fft.ifft2(x0)
     return torch.real(x0)
 
@@ -49,17 +50,17 @@ def fourier_loss(x, y, ctf, W=None, sig=None):
             x, dim=[-1, -2]), dim=[-1, -2], norm='ortho')
     y = torch.fft.fft2(torch.fft.fftshift(
         y, dim=[-1, -2]), dim=[-1, -2], norm='ortho')
-    x = torch.multiply(x, ctf)
+    x = multiply(x, ctf)
     # if W != None:
     #    y = torch.multiply(y, W)
     # else:
     #     x = torch.multiply(x,ctf)
     if W != None:
         l = torch.mean(torch.mean(
-            torch.multiply(W, torch.abs(x - y) ** 2), dim=[-1, -2]))
+            torch.multiply(W, absolute_squared(x - y)), dim=[-1, -2]))
     else:
         l = torch.mean(torch.mean(
-            torch.abs(x - y) ** 2, dim=[-1, -2]))
+            absolute_squared(x - y), dim=[-1, -2]))
     return l
 
 
@@ -168,11 +169,11 @@ class PointsToImages(nn.Module):
                 valid = ((0 <= x_) * (x_ < self.os * self.box_size) *
                          (0 <= y_) * (y_ < self.os * self.box_size)).long()
 
-                idx = ((y_ * self.box_size * self.os + x_) * valid).squeeze()
+                idx = ((y_ * self.box_size * self.os + x_) * valid).squeeze(-1)
                 idx = torch.stack(self.n_classes * [idx], 1)
-                w = (w * valid.type_as(w)).squeeze()
+                w = (w * valid.type_as(w)).squeeze(-1)
                 w = torch.stack(self.n_classes * [w], 1)
-                im.scatter_add_(2, idx, w * values)
+                im = source_order_scatter(im, idx, w * values)
         im = im.reshape(self.batch_size, self.n_classes,
                         self.os * self.box_size, self.os * self.box_size)
 
@@ -250,9 +251,9 @@ class FourierImageSmoother(nn.Module):
         Fims = torch.fft.fft2(torch.fft.fftshift(
             ims, dim=[-2, -1]), norm='ortho')
         if self.n_classes > 1:
-            out = torch.sum(Filts * Fims, dim=1)
+            out = sum_complex(multiply(Filts, Fims), dim=1)
         else:
-            out = Filts * Fims
+            out = multiply(Filts, Fims)
         if self.os > 1:
             out = self.crop(out, self.os)
         return out
@@ -402,17 +403,25 @@ class PointsToVolumes(nn.Module):
                         w = (w * valid.type_as(w)).squeeze(2)
                         w = torch.stack(self.n_classes * [w], 1)
 
-                    vol.scatter_add_(2, idx, w * amplitudes)
+                    vol = source_order_scatter(vol, idx, w * amplitudes)
 
         vol = vol.reshape(self.batch_size, self.n_classes,
                           self.os*self.box_size, self.os*self.box_size, self.os*self.box_size)
         return vol
 
 
+def _frc_mean(source, index, dim=-1):
+    if source.device.type == 'musa':
+        return frc_scatter_mean(source, index, dim)
+    return scatter_mean(source, index, dim)
+
+
 def frc(x, y, ctf, batch_reduce='sum'):
+    if y.ndim == 4:
+        y = y.squeeze(1)
     y = torch.fft.fft2(torch.fft.fftshift(
-        y.squeeze(), dim=[-1, -2]), dim=[-1, -2])
-    x = torch.multiply(x, ctf)
+        y, dim=[-1, -2]), dim=[-1, -2])
+    x = multiply(x, ctf)
     N = x.shape[-1]
     device = x.device
     batch_size = x.shape[0]
@@ -423,16 +432,19 @@ def frc(x, y, ctf, batch_reduce='sum'):
     R = torch.cat(batch_size * [torch.fft.fftshift(torch.round(
         torch.pow(X ** 2 + Y ** 2, 0.5)).long()).unsqueeze(0)], 0).to(device)
 
-    num = scatter_mean(torch.real(x * torch.conj(y)).flatten(start_dim=-2),
+    num = _frc_mean(torch.real(x * torch.conj(y)).flatten(start_dim=-2),
                        R.flatten(start_dim=-2))
 
     den = torch.pow(
-        scatter_mean(torch.abs(x.flatten(start_dim=-2))
+        _frc_mean(torch.abs(x.flatten(start_dim=-2))
                      ** 2, R.flatten(start_dim=-2))
-        * scatter_mean(torch.abs(y.flatten(start_dim=-2)) ** 2,
+        * _frc_mean(torch.abs(y.flatten(start_dim=-2)) ** 2,
                        R.flatten(start_dim=-2)), 0.5)
     FRC = num / (den + eps)
-    FRC = torch.sum(num / den, 0)
+    # Keep the same zero-power protection when reducing over the batch.  The
+    # radius-zero shell can have zero power in either input, so ``num / den``
+    # produces 0/0 even though the guarded per-sample FRC above is finite.
+    FRC = torch.sum(num / (den + eps), 0)
 
     return FRC
 
@@ -541,6 +553,7 @@ def visualize_latent(z, c, s=0.1, alpha=0.5, cmap='jet', method='umap'):
     elif method == 'pca':
         embed = PCA(n_components=2).fit_transform(z)
     elif method == 'tsne':
+        from tsnecuda import TSNE
         tsne = TSNE(n_jobs=16)
         embed = tsne.fit_transform(z)
     elif method == 'umap':
@@ -820,6 +833,8 @@ def fourier_shift_2d(
     bi = b * grid_ft.imag
     ab_ri = (a + b) * (grid_ft.real + grid_ft.imag)
 
+    if torch.is_tensor(grid_ft) and grid_ft.device.type == 'musa':
+        return torch.complex(ar - bi, ab_ri - ar - bi)
     return ar - bi + 1j * (ab_ri - ar - bi)
 
 
@@ -1313,6 +1328,8 @@ def radius_graph(X, r, workers):
 
 
 def scatter(src, inds, dim=-1):
+    if inds.ndim == src.ndim + 1 and inds.shape[0] == 1:
+        inds = inds.squeeze(0)
     inds = inds.expand(src.size())
     size = list(src.size())
     size[dim] = int(inds.max()) + 1

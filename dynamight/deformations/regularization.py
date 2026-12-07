@@ -7,7 +7,9 @@ from ..models.encoder import HetEncoder
 from ..models.decoder import DisplacementDecoder
 from ..data.handlers.particle_image_preprocessor import ParticleImagePreprocessor
 from ..models.losses import GeometricLoss
+from ..musa_math import multiply
 from ..utils.utils_new import fourier_loss, power_spec2
+from .checkpoint_rng import randn_like
 
 
 def calibrate_regularization_parameter(
@@ -25,7 +27,8 @@ def calibrate_regularization_parameter(
     subset_percentage: float = 10,
     batch_size: int = 100,
     recompute_data_normalization=False,
-    particle_indices=None
+    particle_indices=None,
+    n_workers: int = 8
 ):
     """Compute a regularisation parameter for the geometry regularisation function.
 
@@ -58,7 +61,7 @@ def calibrate_regularization_parameter(
     dataloader = DataLoader(
         dataset=subset,
         batch_size=batch_size,
-        num_workers=8,
+        num_workers=n_workers,
         shuffle=True,
         pin_memory=False
     )
@@ -146,7 +149,7 @@ def _compute_data_norm(
 
         mu, logsigma = encoder(y_in, ctf)
         # mu, logsigma, denois1, out1, target1 = encoder(y_in, ctf)
-        z = mu + torch.exp(0.5 * logsigma) * torch.randn_like(mu)
+        z = mu + torch.exp(0.5 * logsigma) * randn_like(mu)
         z_in = z
         Proj, new_points, deformed_points = decoder(z_in, r, shift)
 
@@ -166,7 +169,7 @@ def _compute_data_norm(
             if recompute_data_normalization == True:
                 yf = torch.fft.fft2(torch.fft.fftshift(
                     y, dim=[-1, -2]), dim=[-1, -2], norm='ortho')
-                Projf = torch.multiply(Proj, ctf)
+                Projf = multiply(Proj, ctf)
                 SR, sr = power_spec2(
                     (yf-Projf), batch_reduce='mean')
                 S2, s2 = power_spec2(y, batch_reduce='mean')
@@ -243,7 +246,7 @@ def _compute_geometry_norm(
         # pass data through model
         mu, logsigma = encoder(y_in, ctf)
         # mu, logsigma, denois1, out1, target1 = encoder(y_in, ctf)
-        z = mu + torch.exp(0.5 * logsigma) * torch.randn_like(mu)
+        z = mu + torch.exp(0.5 * logsigma) * randn_like(mu)
         z_in = z
         Proj, new_points, deformed_points = decoder(z_in, r, shift)
 

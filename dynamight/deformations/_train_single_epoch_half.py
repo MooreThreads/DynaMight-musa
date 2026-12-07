@@ -1,4 +1,5 @@
 import torch
+from ..musa_math import multiply
 import numpy as np
 from tqdm import tqdm
 import sys
@@ -7,6 +8,7 @@ import matplotlib.pyplot as plt
 from ..models.constants import ConsensusInitializationMode, RegularizationMode
 from ..models.losses import GeometricLoss, denoisloss
 from ..utils.utils_new import frc, fourier_loss, power_spec2, count_interior_points
+from .checkpoint_rng import randn_like
 
 
 def train_epoch(
@@ -89,7 +91,7 @@ def train_epoch(
             y_in.detach(), ctf.detach())
         # mu, logsigma, denois1, out1,  target1 = encoder(
         #    y_in.detach(), ctf.detach())
-        z = mu + torch.exp(0.5 * logsigma) * torch.randn_like(mu)
+        z = mu + torch.exp(0.5 * logsigma) * randn_like(mu)
         z_in = z
 
         Proj, new_points, deformed_points = decoder(
@@ -276,7 +278,7 @@ def val_epoch(
 
         mu, logsigma = encoder(y_in, ctf)
         #mu, logsigma, denois1, out1, target1 = encoder(y_in, ctf)
-        z = mu + torch.exp(0.5 * logsigma) * torch.randn_like(mu)
+        z = mu + torch.exp(0.5 * logsigma) * randn_like(mu)
         z_in = z
 
         Proj, new_points, deformed_points = decoder(
@@ -305,7 +307,7 @@ def val_epoch(
         with torch.no_grad():
             yf = torch.fft.fft2(torch.fft.fftshift(
                 y, dim=[-1, -2]), dim=[-1, -2], norm='ortho')
-            Projf = torch.multiply(Proj, ctf)
+            Projf = multiply(Proj, ctf)
             SR, sr = power_spec2(
                 (yf-Projf), batch_reduce='mean')
             S2, s2 = power_spec2(y, batch_reduce='mean')
@@ -404,9 +406,9 @@ def validate_epoch(
         mu_h1, logsigma_h1 = encoder_half1(y_in.detach(), ctf.detach())
         mu_h2, logsigma_h2 = encoder_half2(y_in.detach(), ctf.detach())
         # + torch.exp(0.5 * logsigma_h1) * torch.randn_like(mu_h1)
-        z_h1 = mu_h1 + torch.exp(0.5 * logsigma_h1) * torch.randn_like(mu_h1)
+        z_h1 = mu_h1 + torch.exp(0.5 * logsigma_h1) * randn_like(mu_h1)
         # + torch.exp(0.5 * logsigma_h2) * torch.randn_like(mu_h2)
-        z_h2 = mu_h2 + torch.exp(0.5 * logsigma_h2) * torch.randn_like(mu_h2)
+        z_h2 = mu_h2 + torch.exp(0.5 * logsigma_h2) * randn_like(mu_h2)
         z_in_h1 = z_h1
         z_in_h2 = z_h2
 
@@ -471,8 +473,8 @@ def validate_epoch(
                                 new_points_h2)**2, -1), 0)
             yf = torch.fft.fft2(torch.fft.fftshift(
                 y, dim=[-1, -2]), dim=[-1, -2], norm='ortho')
-            Projf_h1 = torch.multiply(Proj_h1, ctf)
-            Projf_h2 = torch.multiply(Proj_h2, ctf)
+            Projf_h1 = multiply(Proj_h1, ctf)
+            Projf_h2 = multiply(Proj_h2, ctf)
             SR_h1, sr_h1 = power_spec2(
                 (yf-Projf_h1), batch_reduce='mean')
             SR_h2, sr_h2 = power_spec2(

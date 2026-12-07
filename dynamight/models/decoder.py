@@ -8,6 +8,8 @@ from tqdm import tqdm
 import sys
 import mrcfile
 from dynamight.models.blocks import LinearBlock
+from dynamight.models.mask_positions import refresh_mask_positions
+from dynamight.musa_math import multiply, sum_complex
 from dynamight.models.utils import positional_encoding, initialize_points_from_volume
 from dynamight.utils.utils_new import PointProjector, PointsToImages, \
     FourierImageSmoother, PointsToVolumes, \
@@ -72,6 +74,12 @@ class DisplacementDecoder(torch.nn.Module):
         )
         self.p2v = PointsToVolumes(
             box_size, n_classes, grid_oversampling_factor)
+
+        # load_models restores this metadata on these same submodules. Keep
+        # fresh and resumed checkpoint objects structurally identical too.
+        self.projector.device = device
+        self.p2i.device = device
+        self.p2v.device = device
 
         # parameter initialisation
         self.output[-1].weight.data.fill_(0.0)
@@ -311,22 +319,8 @@ class DisplacementDecoder(torch.nn.Module):
         self.model_distances = torch.pow(torch.sum(differences**2, 1), 0.5)
         self.mean_graph_distance = torch.mean(self.model_distances)
 
-    def mask_model_positions(self):
-        unmasked_indices = torch.round(
-            (self.model_positions+0.5)*(self.box_size-1)).long().cpu()
-        unmasked_indices = torch.clamp(unmasked_indices, 0, self.box_size-1)
-        unmasked_positions = self.model_positions[
-            self.mask[unmasked_indices[:, 0], unmasked_indices[:, 1], unmasked_indices[:, 2]] > 0.9]
-        print('Number of flexible points:', unmasked_positions.shape[0])
-        masked_positions = self.model_positions[
-            self.mask[unmasked_indices[:, 0], unmasked_indices[:, 1], unmasked_indices[:, 2]] < 0.9]
-        self.unmasked_positions = torch.nn.Parameter(
-            unmasked_positions, requires_grad=True)
-        self.masked_positions = torch.nn.Parameter(
-            masked_positions, requires_grad=True)
-        self.n_active_points = self.unmasked_positions.shape[0]
-        self.active_indices = torch.where((self.mask[unmasked_indices[:, 0],
-                                                     unmasked_indices[:, 1], unmasked_indices[:, 2]] > 0.9) == True)[0]
+    def mask_model_positions(self, optimizers=()):
+        refresh_mask_positions(self, optimizers)
 
     @ property
     def physical_parameters(self) -> torch.nn.ParameterList:
@@ -391,6 +385,8 @@ class DisplacementDecoder(torch.nn.Module):
             R, M = radial_index_mask3(
                 self.grid_oversampling_factor*self.vol_box)
         R = torch.stack(self.image_smoother.n_classes * [R.to(self.device)], 0)
+        if R.device.type == 'musa':
+            R = R.to(dtype=self.image_smoother.B.dtype)
 
         F = torch.exp(-(scaling_fac/(self.image_smoother.B[:, None, None,
                                                            None])**2) * R**2)  # * (torch.nn.functional.softmax(self.image_smoother.A[
@@ -399,7 +395,7 @@ class DisplacementDecoder(torch.nn.Module):
 
         bs = 2
         Filts = torch.stack(bs * [FF], 0)
-        Filtim = torch.sum(Filts * volume, 1)
+        Filtim = sum_complex(multiply(Filts, volume), 1)
         Filtim = fourier_crop3(Filtim, self.grid_oversampling_factor)
         volume = torch.real(torch.fft.fftshift(
             torch.fft.ifftn(Filtim, dim=[-3, -2, -1], norm='ortho'), dim=[-1, -2, -3]))
@@ -434,6 +430,8 @@ class DisplacementDecoder(torch.nn.Module):
             R, M = radial_index_mask3(
                 self.grid_oversampling_factor*self.vol_box)
         R = torch.stack(self.image_smoother.n_classes * [R.to(self.device)], 0)
+        if R.device.type == 'musa':
+            R = R.to(dtype=self.image_smoother.B.dtype)
         # F = torch.exp(-(1/(self.image_smoother.B[:, None, None,
         #                                          None])**2) * R**2) * (self.image_smoother.A[
         #                                              0, None,
@@ -458,7 +456,7 @@ class DisplacementDecoder(torch.nn.Module):
             F, dim=[-3, -2, -1]), dim=[-3, -2, -1], norm='ortho'))*(0.01+self.image_smoother.A[:, None, None, None]**2)*scaling_fac/(self.image_smoother.B[:, None, None, None])
         bs = V.shape[0]
         Filts = torch.stack(bs * [FF], 0)
-        Filtim = torch.sum(Filts * V, 1)
+        Filtim = sum_complex(multiply(Filts, V), 1)
         Filtim = fourier_crop3(Filtim, self.grid_oversampling_factor)
         V = torch.real(torch.fft.fftshift(torch.fft.ifftn(
             Filtim, dim=[-3, -2, -1], norm='ortho'), dim=[-1, -2, -3]))
@@ -833,22 +831,8 @@ class DisplacementDecoderRigid(torch.nn.Module):
         self.model_distances = torch.pow(torch.sum(differences**2, 1), 0.5)
         self.mean_graph_distance = torch.mean(self.model_distances)
 
-    def mask_model_positions(self):
-        unmasked_indices = torch.round(
-            (self.model_positions+0.5)*(self.box_size-1)).long().cpu()
-        unmasked_indices = torch.clamp(unmasked_indices, 0, self.box_size-1)
-        unmasked_positions = self.model_positions[
-            self.mask[unmasked_indices[:, 0], unmasked_indices[:, 1], unmasked_indices[:, 2]] > 0.9]
-        print('Number of flexible points:', unmasked_positions.shape[0])
-        masked_positions = self.model_positions[
-            self.mask[unmasked_indices[:, 0], unmasked_indices[:, 1], unmasked_indices[:, 2]] < 0.9]
-        self.unmasked_positions = torch.nn.Parameter(
-            unmasked_positions, requires_grad=True)
-        self.masked_positions = torch.nn.Parameter(
-            masked_positions, requires_grad=True)
-        self.n_active_points = self.unmasked_positions.shape[0]
-        self.active_indices = torch.where((self.mask[unmasked_indices[:, 0],
-                                                     unmasked_indices[:, 1], unmasked_indices[:, 2]] > 0.9) == True)[0]
+    def mask_model_positions(self, optimizers=()):
+        refresh_mask_positions(self, optimizers)
 
     def mask_positions(self):
         unmasked_indices = torch.round(

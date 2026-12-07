@@ -38,6 +38,10 @@ def initialize_points_from_binary_volume(
     n_points: int,
 ) -> torch.Tensor:
     """Place points randomly within a binary volume."""
+    if n_points < 1 or volume.ndim != 3 or len(set(volume.shape)) != 1 or volume.shape[0] < 2:
+        raise ValueError("DYNAMIGHT_INVALID_POINT_VOLUME: expected a cubic volume and positive point count")
+    if not torch.any(volume == 1).item():
+        raise ValueError("DYNAMIGHT_EMPTY_POINT_VOLUME: no voxels exceed the initialization threshold")
     points = []
     sidelength = volume.shape[0]
     while len(points) < n_points:

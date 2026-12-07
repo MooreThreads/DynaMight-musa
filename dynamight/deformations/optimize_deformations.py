@@ -8,6 +8,7 @@ Created on Thu Aug  5 11:31:48 2021
 
 import os
 import sys
+import random
 import time
 from pathlib import Path
 from typing import Optional
@@ -22,6 +23,24 @@ from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 # from torch_geometric.nn import knn_graph, radius_graph
 from .regularization import calibrate_regularization_parameter
+from .checkpoint_inputs import restore_training_inputs
+from .checkpoint_loaders import (capture_training_loader_state,
+                                 restore_training_loader_state,
+                                 validate_training_loaders)
+from .checkpoint_poses import restore_training_poses
+from .checkpoint_epoch import restore_training_epoch
+from .checkpoint_volume_box import restore_training_volume_box
+from .checkpoint_optimizers import (
+    capture_training_optimizers, restore_training_optimizers, training_parameter_map)
+from .checkpoint_rng import (
+    capture_aligned_rng_state,
+    capture_training_rng,
+    configure_aligned_rng,
+    restore_aligned_rng_state,
+    restore_training_rng,
+)
+from .checkpoint_phase import (capture_training_phase_state,
+                               restore_training_phase_state)
 from ..data.handlers.particle_image_preprocessor import \
     ParticleImagePreprocessor
 from ..data.dataloaders.relion import RelionDataset, write_relion_job_exit_status, abort_if_relion_abort, is_relion_abort
@@ -45,6 +64,7 @@ from ..utils.coarse_grain import optimize_coarsegraining
 from typer import Option
 
 from .._cli import cli
+from ..musa_device import resolve_device, synchronize_device
 
 
 @cli.command(no_args_is_help=True)
@@ -86,6 +106,8 @@ def optimize_deformations(
     pipeline_control=None,
     use_data_normalization: bool = True,
     kld_factor: float = 0.01,
+    device: Optional[str] = None,
+    seed: Optional[int] = None,
 ):
 
     try:
@@ -128,8 +150,17 @@ def optimize_deformations(
         else:
             typer.echo(f"Training on GPU {gpu_id}")
 
-        device = 'cpu' if gpu_id is None else 'cuda:' + str(gpu_id)
-        torch.cuda.empty_cache()
+        device = resolve_device(device, gpu_id)
+        typer.echo(f"Resolved training device: {device}")
+        if seed is not None:
+            random.seed(seed)
+            np.random.seed(seed)
+            torch.manual_seed(seed)
+            if device.type == 'musa':
+                torch.musa.manual_seed_all(seed)
+        configure_aligned_rng(seed)
+        synchronize_device(device)
+        split_generator = None if seed is None else torch.Generator(device='cpu').manual_seed(seed)
         typer.echo('Initializing the particle dataset')
 
         relion_dataset = RelionDataset(
@@ -161,35 +192,38 @@ def optimize_deformations(
         shifts_op = torch.optim.Adam([shifts], lr=1e-3)  # 1e-3)
 
         # initialise training dataloaders
+        start_epoch = 0
+        resume_terminal = False
         if checkpoint_file is not None:  # get subsets from checkpoint if present
             cp = torch.load(checkpoint_file, map_location=device, weights_only=False)
-            inds_half1 = cp['indices_half1'].cpu().numpy()
-            val_indices = cp['indices_val'].cpu().numpy()
-            inds_half2 = list(
-                (set(range(len(particle_dataset))) - set(list(inds_half1))))
-            inds_half2 = list(set(list(inds_half1))-set(list(val_indices)))
+            gpu_box = restore_training_volume_box(cp, box_size)
+            start_epoch = restore_training_epoch(cp, 2*n_epochs)
+            (inds_half1, inds_half2, inds_val,
+             lambda_regularization_half1,
+             lambda_regularization_half2) = restore_training_inputs(cp, len(particle_dataset))
+            loader_state = restore_training_loader_state(cp, particle_dataset, n_workers)
+            batch_size = loader_state['policy']['batch_size']
+            restore_training_poses(cp, angles, shifts)
             print(len(inds_half2))
             dataset_half1 = torch.utils.data.Subset(
-                particle_dataset, inds_half1)
+                particle_dataset, loader_state['indices']['half1'])
             dataset_half2 = torch.utils.data.Subset(
-                particle_dataset, inds_half2)
+                particle_dataset, loader_state['indices']['half2'])
             val_dataset = torch.utils.data.Subset(
-                particle_dataset, val_indices)
-            lambda_regularization_half1 = cp['regularization_parameter_h1']
-            lambda_regularization_half1 = cp['regularization_parameter_h2']
-            n_warmup_epochs = n_warmup_epochs
-            half1_indices = inds_half1
-            half2_indices = inds_half2
+                particle_dataset, loader_state['indices']['validation'])
+            half1_indices = torch.tensor(inds_half1, dtype=torch.long, device='cpu')
+            half2_indices = torch.tensor(inds_half2, dtype=torch.long, device='cpu')
+            val_indices = torch.tensor(inds_val, dtype=torch.long, device='cpu')
             print('continuing training from a given checkpoint file')
 
         else:
 
             train_dataset, val_dataset = torch.utils.data.dataset.random_split(
-                particle_dataset, [len(particle_dataset)-len(particle_dataset)//10, len(particle_dataset)//10])
+                particle_dataset, [len(particle_dataset)-len(particle_dataset)//10, len(particle_dataset)//10], generator=split_generator)
             dataset_half1, dataset_half2 = torch.utils.data.dataset.random_split(
                 train_dataset, [len(train_dataset) // 2,
                                 len(train_dataset) - len(
-                    train_dataset) // 2])
+                    train_dataset) // 2], generator=split_generator)
 
         data_loader_half1 = DataLoader(
             dataset=dataset_half1,
@@ -215,6 +249,14 @@ def optimize_deformations(
             pin_memory=True
         )
 
+        if checkpoint_file is not None:
+            validate_training_loaders(loader_state, particle_dataset, {
+                'half1': data_loader_half1, 'half2': data_loader_half2,
+                'validation': data_loader_val})
+            half1_indices = torch.tensor(inds_half1, dtype=torch.long, device='cpu')
+            half2_indices = torch.tensor(inds_half2, dtype=torch.long, device='cpu')
+            val_indices = torch.tensor(inds_val, dtype=torch.long, device='cpu')
+
         batch = next(iter(data_loader_half1))
 
         # initialise preprocessor for particle images (masking)
@@ -239,10 +281,16 @@ def optimize_deformations(
 
         n_calibration_particles_h1 = round(len(dataset_half1) * 0.1)
         n_calibration_particles_h2 = round(len(dataset_half2) * 0.1)
-        calibration_indices_h1 = torch.randint(
-            0, len(dataset_half1), (n_calibration_particles_h1,))
-        calibration_indices_h2 = torch.randint(
-            0, len(dataset_half2), (n_calibration_particles_h2,))
+        if checkpoint_file is None:
+            calibration_indices_h1 = torch.randint(
+                0, len(dataset_half1), (n_calibration_particles_h1,))
+            calibration_indices_h2 = torch.randint(
+                0, len(dataset_half2), (n_calibration_particles_h2,))
+        else:
+            calibration_indices_h1 = torch.tensor(
+                loader_state['calibration']['half1'], dtype=torch.long, device='cpu')
+            calibration_indices_h2 = torch.tensor(
+                loader_state['calibration']['half2'], dtype=torch.long, device='cpu')
 
         grid_oversampling_factor = calculate_grid_oversampling_factor(box_size)
 
@@ -292,22 +340,19 @@ def optimize_deformations(
             encoder_half1, encoder_half2, decoder_half1, decoder_half2 = load_models(
                 checkpoint_file, device, box_size, n_classes
             )
-            decoder_half1.model_positions = torch.nn.Parameter(
-                initial_points.to(device), requires_grad=True)
-            decoder_half2.model_positions = torch.nn.Parameter(
-                initial_points.to(device), requires_grad=True)
-            decoder_half1.amp = torch.nn.Parameter(
-                50 * torch.ones(n_classes, n_points).to(device), requires_grad=False
-            )
-            decoder_half1.ampvar = torch.nn.Parameter(
-                torch.randn(n_classes, n_points).to(device), requires_grad=True
-            )
-            decoder_half2.amp = torch.nn.Parameter(
-                50 * torch.ones(n_classes, n_points).to(device), requires_grad=False
-            )
-            decoder_half2.ampvar = torch.nn.Parameter(
-                torch.randn(n_classes, n_points).to(device), requires_grad=True
-            )
+            # Keep the loaded Parameters and validate both halves before setting metadata.
+            for decoder in (decoder_half1, decoder_half2):
+                for name, shape in (
+                    ('model_positions', (n_points, 3)),
+                    ('amp', (n_classes, n_points)),
+                    ('ampvar', (n_classes, n_points)),
+                ):
+                    parameter = getattr(decoder, name, None)
+                    if (not isinstance(parameter, torch.nn.Parameter)
+                            or tuple(parameter.shape) != shape
+                            or parameter.layout != torch.strided or parameter.is_meta):
+                        raise ValueError(
+                            f'DYNAMIGHT_INVALID_DECODER_CHECKPOINT: {name} requires a dense Parameter of shape {shape}')
             decoder_half1.n_points = n_points
             decoder_half2.n_points = n_points
 
@@ -330,10 +375,13 @@ def optimize_deformations(
                 'model_positions': initial_points
 
             }
-            decoder_half1 = DisplacementDecoder(**decoder_kwargs).to(device)
-            decoder_half2 = DisplacementDecoder(**decoder_kwargs).to(device)
+            decoder_half1 = DisplacementDecoder(
+                **{**decoder_kwargs, 'model_positions': initial_points.clone()}).to(device)
+            decoder_half2 = DisplacementDecoder(
+                **{**decoder_kwargs, 'model_positions': initial_points.clone()}).to(device)
+            gpu_box = decoder_half1.vol_box
 
-        if initialization_mode == ConsensusInitializationMode.MAP:
+        if checkpoint_file is None and initialization_mode == ConsensusInitializationMode.MAP:
             with mrcfile.open(initial_model) as mrc:
                 Ivol = torch.tensor(mrc.data)
                 fits = False
@@ -350,10 +398,12 @@ def optimize_deformations(
                                                            decoder_half2.model_positions[:, 1], c=torch.ones(decoder_half2.model_positions.shape[0]), s=3), -1)
                         fits = True
                         print('consensus gaussian models initialized')
-                        torch.cuda.empty_cache()
+                        synchronize_device(device)
                         gpu_box = decoder_half1.vol_box
-                    except Exception as error:
-                        torch.cuda.empty_cache()
+                    except torch.OutOfMemoryError as error:
+                        synchronize_device(device)
+                        if min(Ivol.shape) <= 16:
+                            raise
                         print(
                             'volume too large: change size of output volumes. (If you want the original box size for the output volumes use a bigger gpu.', error)
                         Ivol = torch.nn.functional.avg_pool3d(
@@ -381,8 +431,8 @@ def optimize_deformations(
             decoder_half2.model_positions.requires_grad = False
 
         # setting up parameters for optimisers, want non-physical parameters
-        enc_half1_params = encoder_half1.parameters()
-        enc_half2_params = encoder_half2.parameters()
+        enc_half1_params = list(encoder_half1.parameters())
+        enc_half2_params = list(encoder_half2.parameters())
         enc_half1_optimizer = torch.optim.Adam(enc_half1_params, lr=LR)
         enc_half2_optimizer = torch.optim.Adam(enc_half2_params, lr=LR)
 
@@ -402,6 +452,21 @@ def optimize_deformations(
             decoder_half1.baseline_parameters, lr=100*posLR)
         baseline_parameter_optimizer_half2 = torch.optim.Adam(
             decoder_half2.baseline_parameters, lr=100*posLR)
+
+        if checkpoint_file is not None:
+            restore_training_optimizers(cp, {
+                'enc_half1_optimizer': enc_half1_optimizer,
+                'enc_half2_optimizer': enc_half2_optimizer,
+                'dec_half1_optimizer': dec_half1_optimizer,
+                'dec_half2_optimizer': dec_half2_optimizer,
+                'physical_parameter_optimizer_half1': physical_parameter_optimizer_half1,
+                'physical_parameter_optimizer_half2': physical_parameter_optimizer_half2,
+                'baseline_parameter_optimizer_half1': baseline_parameter_optimizer_half1,
+                'baseline_parameter_optimizer_half2': baseline_parameter_optimizer_half2,
+                'angles_op': angles_op,
+                'shifts_op': shifts_op,
+            }, training_parameter_map(
+                encoder_half1, encoder_half2, decoder_half1, decoder_half2, angles, shifts))
 
         mean_dist_half1 = torch.zeros(n_points)
         mean_dist_half2 = torch.zeros(n_points)
@@ -429,6 +494,8 @@ def optimize_deformations(
         finalization_epochs = 1e4
         reg_fixed_h1 = False
         reg_fixed_h2 = False
+        nosub_ind_h1 = 0
+        nosub_ind_h2 = 0
 
         # connectivity graphs are computed differently depending on the initialisation mode
         with torch.no_grad():
@@ -485,7 +552,51 @@ def optimize_deformations(
         cols = torch.arange(len(particle_dataset))/len(particle_dataset)
 
         # the actual training loop
-        for epoch in range(2*n_epochs):
+        phase_configuration = {
+            'n_epochs': n_epochs,
+            'n_warmup_epochs': n_warmup_epochs,
+            'consensus_update_rate': consensus_update_rate,
+            'consensus_update_decay': consensus_update_decay,
+            'regularization_factor': regularization_factor,
+            'apply_bfactor': apply_bfactor,
+            'use_data_normalization': use_data_normalization,
+            'kld_factor': kld_factor,
+            'initialization_mode': initialization_mode,
+            'regularization_mode_half1': regularization_mode_half1,
+            'regularization_mode_half2': regularization_mode_half2,
+        }
+        if checkpoint_file is not None:
+            restored_phase = restore_training_phase_state(
+                cp, phase_configuration, device,
+                {'Sig': Sig, 'data_normalization_mask': data_normalization_mask})
+            finalizing = restored_phase['finalizing']
+            final = restored_phase['final']
+            finalization_epochs = restored_phase['finalization_epochs']
+            old_loss_half1 = restored_phase['old_loss_half1']
+            old2_loss_half1 = restored_phase['old2_loss_half1']
+            old_loss_half2 = restored_phase['old_loss_half2']
+            old2_loss_half2 = restored_phase['old2_loss_half2']
+            nosub_ind_h1 = restored_phase['nosub_ind_h1']
+            nosub_ind_h2 = restored_phase['nosub_ind_h2']
+            consensus_update_rate_h1 = restored_phase['consensus_update_rate_h1']
+            consensus_update_rate_h2 = restored_phase['consensus_update_rate_h2']
+            consensus_update_rate = restored_phase['consensus_update_rate']
+            regularization_factor_h1 = restored_phase['regularization_factor_h1']
+            regularization_factor_h2 = restored_phase['regularization_factor_h2']
+            reg_fixed_h1 = restored_phase['reg_fixed_h1']
+            reg_fixed_h2 = restored_phase['reg_fixed_h2']
+            regularization_mode_half1 = restored_phase['regularization_mode_half1']
+            regularization_mode_half2 = restored_phase['regularization_mode_half2']
+            Sig = restored_phase['Sig']
+            data_normalization_mask = restored_phase['data_normalization_mask']
+            if restored_phase['update_epochs'] is not None:
+                update_epochs = restored_phase['update_epochs']
+            resume_terminal = restored_phase['training_complete']
+            restore_training_rng(cp, device)
+            restore_aligned_rng_state(cp.get('training_aligned_rng_state'))
+
+        loop_end = start_epoch if resume_terminal else 2*n_epochs
+        for epoch in range(start_epoch, loop_end):
             abort_if_relion_abort(output_directory)
             # first, recompute the graphs
             print('setting epoch type')
@@ -709,7 +820,8 @@ def optimize_deformations(
                         mode=regularization_mode_half1,
                         edge_weights=edge_weights_h1,
                         edge_weights_dis=edge_weights_dis_h1,
-                        particle_indices=calibration_indices_h1
+                        particle_indices=calibration_indices_h1,
+                        n_workers=n_workers
                     )
                 else:
                     current = previous
@@ -733,7 +845,8 @@ def optimize_deformations(
                         mode=regularization_mode_half2,
                         edge_weights=edge_weights_h2,
                         edge_weights_dis=edge_weights_dis_h2,
-                        particle_indices=calibration_indices_h2
+                        particle_indices=calibration_indices_h2,
+                        n_workers=n_workers
                     )
                 else:
                     current = previous
@@ -781,7 +894,7 @@ def optimize_deformations(
                             edge_weights_dis=edge_weights_dis_h1
                         )
                         fits = True
-                        torch.cuda.empty_cache()
+                        synchronize_device(device)
                         print('Using a batch size of', batch_size)
                         decoder_half1.warmup = True
                         decoder_half1.amp.requires_grad = decoder_half2.amp.requires_grad
@@ -796,9 +909,11 @@ def optimize_deformations(
                             decoder_half1.physical_parameters, lr=posLR)
                         baseline_parameter_optimizer_half1 = torch.optim.Adam(
                             decoder_half1.baseline_parameters, lr=100*posLR)
-                    except Exception as error:
+                    except torch.OutOfMemoryError as error:
                         print(error)
-                        torch.cuda.empty_cache()
+                        synchronize_device(device)
+                        if batch_size <= 1:
+                            raise
                         batch_size = batch_size//2
                         print(
                             'WARNING! batch size too large for gpu, trying with new batch size of:', batch_size)
@@ -899,7 +1014,7 @@ def optimize_deformations(
             ref_mask = None
 
             ref_pos_h1 = update_model_positions(particle_dataset, data_preprocessor, encoder_half1,
-                                                decoder_half1, shifts, angles,  idix_half1, consensus_update_pooled_particles, batch_size)
+                                                decoder_half1, shifts, angles,  idix_half1, consensus_update_pooled_particles, batch_size, n_workers=n_workers)
             if epoch > (n_warmup_epochs - 1) and initialization_mode in (ConsensusInitializationMode.MAP, ConsensusInitializationMode.EMPTY):
 
                 if ((epoch % 15 == 0 and epoch % 30 != 0) or final == 1):
@@ -1064,12 +1179,12 @@ def optimize_deformations(
 
                 if consensus_update_rate_h1 != 0 or final == 1:
                     new_pos_h1 = update_model_positions(particle_dataset, data_preprocessor, encoder_half1,
-                                                        decoder_half1, shifts, angles,  idix_half1, consensus_update_pooled_particles, batch_size)
+                                                        decoder_half1, shifts, angles,  idix_half1, consensus_update_pooled_particles, batch_size, n_workers=n_workers)
                 elif epoch % 15 == 0 and final == 1:
                     new_pos_h1 = decoder_half1.model_positions
 
                 new_pos_h2 = update_model_positions(particle_dataset, data_preprocessor, encoder_half2,
-                                                    decoder_half2, shifts, angles, idix_half2, consensus_update_pooled_particles, batch_size)
+                                                    decoder_half2, shifts, angles, idix_half2, consensus_update_pooled_particles, batch_size, n_workers=n_workers)
 
                 if (losses_half2['reconstruction_loss'] < (old_loss_half2+old2_loss_half2)/2 and consensus_update_rate_h2 != 0 and epoch % update_frequency == 0):
                     old2_loss_half2 = old_loss_half2
@@ -1125,8 +1240,8 @@ def optimize_deformations(
                     print('Epoch', final, 'of', finalization_epochs,
                           'epochs without consensus update')
             if mask_file:
-                decoder_half1.mask_model_positions()
-                decoder_half2.mask_model_positions()
+                decoder_half1.mask_model_positions(optimizers=(dec_half1_optimizer,))
+                decoder_half2.mask_model_positions(optimizers=(dec_half2_optimizer,))
 
             with torch.no_grad():
                 frc_half1 = losses_half1['fourier_ring_correlation'] / \
@@ -1155,6 +1270,8 @@ def optimize_deformations(
                 R3, M3 = radial_index_mask3(decoder_half1.vol_box)
                 R3 = torch.stack(
                     decoder_half1.image_smoother.n_classes * [R3.to(decoder_half1.device)], 0)
+                if R3.device.type == 'musa':
+                    R3 = R3.to(dtype=decoder_half1.image_smoother.B.dtype)
 
                 F3 = torch.exp(-(1/decoder_half1.image_smoother.B[:, None, None,
                                                                   None]**2) * R3**2) * decoder_half1.image_smoother.A[
@@ -1380,7 +1497,7 @@ def optimize_deformations(
             epoch_t = time.time() - start_time
             print('epoch ended')
 
-            if epoch % 5 == 0 or (final > finalization_epochs) or (epoch == n_epochs-1):
+            if epoch % 5 == 0 or (final > finalization_epochs) or (epoch == n_epochs-1) or (epoch == 2*n_epochs-1):
 
                 with torch.no_grad():
                     decoder_half1.vol_box = gpu_box
@@ -1391,7 +1508,21 @@ def optimize_deformations(
                     decoder_half2.vol_box = decoder_half2.box_size
                     gaussian_widths = torch.argmax(torch.nn.functional.softmax(
                         decoder_half1.ampvar, dim=0), dim=0)
-                    checkpoint = {'encoder_half1': encoder_half1,
+                    checkpoint = {'epoch': epoch,
+                                  'epochs_completed': epoch + 1,
+                                  'box_size': box_size,
+                                  'gpu_box': gpu_box,
+                                  'device': str(device),
+                                  'seed': seed,
+                                  'losses_half1': losses_half1,
+                                  'losses_half2': losses_half2,
+                                  # Save split order, resolving the nested Subset used by fresh training.
+                                  'indices_half2': torch.tensor(
+                                      [dataset_half2.dataset.indices[i] for i in dataset_half2.indices]
+                                      if isinstance(dataset_half2.dataset, torch.utils.data.Subset)
+                                      else dataset_half2.indices,
+                                      dtype=torch.long, device='cpu'),
+                                  'encoder_half1': encoder_half1,
                                   'encoder_half2': encoder_half2,
                                   'decoder_half1': decoder_half1,
                                   'decoder_half2': decoder_half2,
@@ -1401,20 +1532,60 @@ def optimize_deformations(
                                   'decoder_half1_state_dict': decoder_half1.state_dict(),
                                   'decoder_half2_state_dict': decoder_half2.state_dict(),
                                   'poses_state_dict': poses.state_dict(),
-                                  'enc_half1_optimizer': enc_half1_optimizer.state_dict(),
-                                  'enc_half2_optimizer': enc_half2_optimizer.state_dict(),
-                                  'cons_optimizer_half1': physical_parameter_optimizer_half1.state_dict(),
-                                  'cons_optimizer_half2': physical_parameter_optimizer_half2.state_dict(),
-                                  'dec_half1_optimizer': dec_half1_optimizer.state_dict(),
-                                  'dec_half2_optimizer': dec_half2_optimizer.state_dict(),
+                                  'training_optimizers': capture_training_optimizers({
+                                      'enc_half1_optimizer': enc_half1_optimizer,
+                                      'enc_half2_optimizer': enc_half2_optimizer,
+                                      'dec_half1_optimizer': dec_half1_optimizer,
+                                      'dec_half2_optimizer': dec_half2_optimizer,
+                                      'physical_parameter_optimizer_half1': physical_parameter_optimizer_half1,
+                                      'physical_parameter_optimizer_half2': physical_parameter_optimizer_half2,
+                                      'baseline_parameter_optimizer_half1': baseline_parameter_optimizer_half1,
+                                      'baseline_parameter_optimizer_half2': baseline_parameter_optimizer_half2,
+                                      'angles_op': angles_op,
+                                      'shifts_op': shifts_op,
+                                  }, training_parameter_map(
+                                      encoder_half1, encoder_half2, decoder_half1, decoder_half2, angles, shifts)),
                                   'indices_half1': torch.tensor(half1_indices),
                                   'indices_val': val_indices,
                                   'refinement_directory': refinement_star_file,
                                   'batch_size': batch_size,
                                   'regularization_parameter_h1': lambda_regularization_half1,
-                                  'regularization_parameter_h2': lambda_regularization_half2}
-                    if final > finalization_epochs or epoch == n_epochs-1:
+                                  'regularization_parameter_h2': lambda_regularization_half2,
+                                  'training_loader_state': capture_training_loader_state(
+                                      particle_dataset, {
+                                          'half1': data_loader_half1, 'half2': data_loader_half2,
+                                          'validation': data_loader_val},
+                                      calibration_indices_h1, calibration_indices_h2, epoch + 1),
+                                  'training_phase_state': capture_training_phase_state(
+                                      {
+                                          'finalizing': finalizing,
+                                          'final': final,
+                                          'finalization_epochs': finalization_epochs,
+                                          'old_loss_half1': old_loss_half1,
+                                          'old2_loss_half1': old2_loss_half1,
+                                          'old_loss_half2': old_loss_half2,
+                                          'old2_loss_half2': old2_loss_half2,
+                                          'nosub_ind_h1': nosub_ind_h1,
+                                          'nosub_ind_h2': nosub_ind_h2,
+                                          'consensus_update_rate_h1': consensus_update_rate_h1,
+                                          'consensus_update_rate_h2': consensus_update_rate_h2,
+                                          'consensus_update_rate': consensus_update_rate,
+                                          'regularization_factor_h1': regularization_factor_h1,
+                                          'regularization_factor_h2': regularization_factor_h2,
+                                          'reg_fixed_h1': reg_fixed_h1,
+                                          'reg_fixed_h2': reg_fixed_h2,
+                                          'regularization_mode_half1': regularization_mode_half1,
+                                          'regularization_mode_half2': regularization_mode_half2,
+                                          'Sig': Sig,
+                                          'data_normalization_mask': data_normalization_mask,
+                                          'update_epochs': locals().get('update_epochs'),
+                                      },
+                                      phase_configuration, epoch, n_epochs),
+                                  'training_rng_state': capture_training_rng(device),
+                                  'training_aligned_rng_state': capture_aligned_rng_state()}
+                    if final > finalization_epochs or epoch == n_epochs-1 or epoch == 2*n_epochs-1:
                         checkpoint_file = checkpoints_directory / 'checkpoint_final.pth'
+                        torch.save(checkpoint, checkpoints_directory / f'{epoch:03}.pth')
                         torch.save(checkpoint, checkpoint_file)
                     else:
                         checkpoint_file = checkpoints_directory / \
@@ -1448,7 +1619,11 @@ def optimize_deformations(
                     write_relion_job_exit_status(
                         output_directory, 'SUCCESS', pipeline_control)
                     break
+        summ.flush()
+        summ.close()
+        write_relion_job_exit_status(output_directory, 'SUCCESS', pipeline_control)
     except Exception as e:
         print(e)
         write_relion_job_exit_status(
             output_directory, 'FAILURE', pipeline_control)
+        raise

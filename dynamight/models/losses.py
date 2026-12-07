@@ -4,6 +4,7 @@ import torch
 
 from .constants import RegularizationMode
 from ..utils.utils_new import scatter
+from ..musa_ops import geometry_gather
 
 
 class GeometricLoss:
@@ -106,8 +107,8 @@ class GeometricLoss:
             (2, n_edges) set of indices into positions
 
         """
-        differences = positions[:, radius_graph[0]] - \
-            positions[:, radius_graph[1]]
+        differences = geometry_gather(positions, radius_graph[0]) - \
+            geometry_gather(positions, radius_graph[1])
         distances = torch.pow(torch.sum(differences ** 2, dim=-1) + 1e-7, 0.5)
         distance_activation = _distance_activation(
             distances, mean_neighbour_distance)
@@ -133,8 +134,8 @@ class GeometricLoss:
         mean_neighbour_distance: float
             mean of distance to neighbours
         """
-        differences = positions[:, radius_graph[0]] - \
-            positions[:, radius_graph[1]]
+        differences = geometry_gather(positions, radius_graph[0]) - \
+            geometry_gather(positions, radius_graph[1])
         distances = torch.pow(torch.sum(differences ** 2, dim=-1), 0.5)
 
         # set cutoff distance for repulsion penalty
@@ -154,7 +155,7 @@ class GeometricLoss:
         knn: torch.Tensor,
         mean_neighbour_distance: float,
     ):
-        differences = positions[:, knn[0]] - positions[:, knn[1]]
+        differences = geometry_gather(positions, knn[0]) - geometry_gather(positions, knn[1])
         distances = torch.pow(torch.sum(differences ** 2, dim=-1) + 1e-7, 0.5)
         cutoff = 1.5 * mean_neighbour_distance
 
@@ -171,8 +172,8 @@ class GeometricLoss:
         edge_weights
     ):
         """Average difference in pairwise distance between consensus and updated model."""
-        differences = positions[:, radius_graph[0]] - \
-            positions[:, radius_graph[1]]
+        differences = geometry_gather(positions, radius_graph[0]) - \
+            geometry_gather(positions, radius_graph[1])
         distances = torch.pow(torch.sum(differences ** 2, dim=-1), 0.5)
         difference_in_pairwise_distances = (
             distances - consensus_pairwise_distances) ** 2
@@ -188,8 +189,8 @@ class GeometricLoss:
         edge_weights
     ):
         """Average difference in pairwise distance between consensus and updated model."""
-        differences = displacements[:, radius_graph[0]] - \
-            displacements[:, radius_graph[1]]
+        differences = geometry_gather(displacements, radius_graph[0]) - \
+            geometry_gather(displacements, radius_graph[1])
         distances = torch.sum(differences ** 2, dim=-1)
 
         return torch.mean(edge_weights*distances)

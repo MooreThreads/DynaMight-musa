@@ -8,12 +8,10 @@ from ..data.dataloaders.relion import RelionDataset
 from torch.utils.data import DataLoader
 from ..utils.utils_new import pdb2points
 from .utils import compute_dimensionality_reduction, compute_latent_space_and_colors, compute_max_deviation
-from .visualizer import Visualizer_val, Visualizer
 import starfile
 from .._cli import cli
 from sklearn.cluster import KMeans
 import matplotlib.pyplot as plt
-from qtpy.QtWidgets import QApplication
 
 
 @cli.command()
@@ -37,6 +35,8 @@ def explore_latent_space(
     pipeline_control=None,
 ):
     # todo: @schwab implement preload images
+    from .visualizer import Visualizer_val, Visualizer
+    from qtpy.QtWidgets import QApplication
 
     # load and prepare models for inference
     print('Visualizing latent space for half:', half_set)

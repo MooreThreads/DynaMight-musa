@@ -11,6 +11,9 @@ from typing import Optional
 import mrcfile
 import numpy as np
 import torch
+from ..musa_device import resolve_device
+from ..checkpoint_data import reconstruction_half_indices, bind_model, load_checkpoint_cpu
+from ..musa_math import divide_real
 from torch.utils.data import DataLoader
 import torch.nn.functional as F
 from scipy.spatial import KDTree
@@ -49,23 +52,32 @@ def deformable_backprojection(
     do_deformations: bool = Option(True),
     pipeline_control=None,
     checkpoint_file=None,
+    device: Optional[str] = None,
+    precision: str = 'float16',
+    n_threads: int = 4,
 ):
     try:
         backprojection_directory = output_directory / 'backprojection'
         backprojection_directory.mkdir(exist_ok=True, parents=True)
 
-        backprojection_batch_size = batch_size
+        # Preserve the explicit reconstruction batch size.
 
-        device = 'cuda:' + str(gpu_id)
+        device = resolve_device(device, gpu_id)
+        if precision not in ('float16', 'float32'):
+            raise ValueError('DYNAMIGHT_INVALID_PRECISION')
+        reconstruction_dtype = torch.float32 if precision == 'float32' else torch.float16
+        if n_threads < 1 or batch_size < 1 or backprojection_batch_size < 1 or data_loader_threads < 0 or downsample < 1:
+            raise ValueError('DYNAMIGHT_INVALID_RECONSTRUCTION_OPTIONS')
+        torch.set_num_threads(n_threads)
+        print(f'Resolved backprojection device: {device}, precision: {precision}')
         if inverse_deformation_directory is None:
             inverse_deformation_directory = output_directory / 'inverse_deformations'
         if vae_directory is None:
             vae_directory = output_directory / \
                 'forward_deformations/checkpoints/checkpoint_final.pth'
 
-        cp = torch.load(inverse_deformation_directory /
-                        'inv_chkpt.pth', map_location=device, weights_only=False)
-        cp_vae = torch.load(vae_directory, map_location=device, weights_only=False)
+        cp = load_checkpoint_cpu(inverse_deformation_directory / 'inv_chkpt.pth')
+        cp_vae = load_checkpoint_cpu(vae_directory)
 
         if refinement_star_file is None:
             refinement_star_file = cp_vae['refinement_directory']
@@ -97,7 +109,9 @@ def deformable_backprojection(
         decoder_half1.eval()
         decoder_half2.eval()
 
-        poses = cp_vae['poses']
+        encoder_half1 = bind_model(encoder_half1, device)
+        encoder_half2 = bind_model(encoder_half2, device)
+        poses = cp_vae['poses'].to(device)
 
         relion_dataset = RelionDataset(
             path=refinement_star_file,
@@ -112,18 +126,7 @@ def deformable_backprojection(
         if preload_images:
             dataset.preload_images()
 
-        inds_half1 = cp_vae['indices_half1'].cpu().numpy()
-
-        try:
-            inds_val = cp_vae['indices_val'].cpu().numpy()
-            inds_half1 = np.concatenate(
-                [inds_half1, inds_val[:inds_val.shape[0]//2]])
-
-        except:
-            print('no validation set given')
-
-        inds_half2 = list(set(range(len(dataset))) -
-                          set(list(inds_half1)))
+        inds_half1, inds_half2 = reconstruction_half_indices(cp_vae, len(dataset))
 
         dataset_half1 = torch.utils.data.Subset(dataset, inds_half1)
         dataset_half2 = torch.utils.data.Subset(dataset, inds_half2)
@@ -133,14 +136,14 @@ def deformable_backprojection(
             batch_size=batch_size,
             num_workers=data_loader_threads,
             shuffle=True,
-            pin_memory=True
+            pin_memory=device.type == 'cuda'
         )
         data_loader_half2 = DataLoader(
             dataset=dataset_half2,
             batch_size=batch_size,
             num_workers=data_loader_threads,
             shuffle=True,
-            pin_memory=True
+            pin_memory=device.type == 'cuda'
         )
 
         batch = next(iter(data_loader_half1))
@@ -151,12 +154,12 @@ def deformable_backprojection(
             circular_mask_thickness=mask_soft_edge_width / box_size
         )
 
-        inv_half1 = cp['inv_half1']
-        inv_half2 = cp['inv_half2']
+        inv_half1 = bind_model(cp['inv_half1'], device)
+        inv_half2 = bind_model(cp['inv_half2'], device)
         inv_half1.load_state_dict(cp['inv_half1_state_dict'])
         inv_half2.load_state_dict(cp['inv_half2_state_dict'])
-        inv_half1 = inv_half1.half().eval()
-        inv_half2 = inv_half2.half().eval()
+        inv_half1 = inv_half1.to(dtype=reconstruction_dtype).eval()
+        inv_half2 = inv_half2.to(dtype=reconstruction_dtype).eval()
 
         latent_dim = inv_half1.latent_dim
 
@@ -225,6 +228,9 @@ def deformable_backprojection(
             device
         )
 
+        torch.save({'latent_space': latent_space, 'indices_half1': inds_half1, 'indices_half2': inds_half2,
+                    'precision': precision, 'device': str(device)},
+                   backprojection_directory / 'reconstruction_metadata.pth')
         print('Initialising output volume for half1')
         lam_thres = box_size ** 3 / 250 ** 3
         V = torch.zeros(box_size, box_size, box_size).to(device)
@@ -237,7 +243,7 @@ def deformable_backprojection(
             smallgrid, decoder_half1.model_positions, box_size
         )
 
-        smallgrid = smallgrid.to(torch.float16)
+        smallgrid = smallgrid.to(dtype=reconstruction_dtype)
         fwd_int = DeformationInterpolator(
             device, smallgrid, smallgrid, box_size, downsample
         )
@@ -251,19 +257,19 @@ def deformable_backprojection(
         current_data_loader = DataLoader(
             dataset=current_data,
             batch_size=backprojection_batch_size,
-            num_workers=4,
+            num_workers=data_loader_threads,
             shuffle=False,
             pin_memory=False,
-            drop_last=True
+            drop_last=False
         )
         nr = 0
         for batch_ndx, sample in enumerate(tqdm(current_data_loader, file=sys.stdout)):
             abort_if_relion_abort(output_directory)
-            r, y, ctf = sample["rotation"].to(torch.float16), sample["image"].to(torch.float16), sample[
+            r, y, ctf = sample["rotation"].to(dtype=reconstruction_dtype), sample["image"].to(dtype=reconstruction_dtype), sample[
                 "ctf"]
             idx = sample['idx']
 
-            z_image = latent_space[idx].to(torch.float16)
+            z_image = latent_space[idx].to(dtype=reconstruction_dtype)
 
             Vol, Filter = backproject_single_image(
                 z_image=z_image,
@@ -278,25 +284,20 @@ def deformable_backprojection(
                 ctf=ctf,
                 data_preprocessor=data_preprocessor,
                 use_ctf=True,
-                do_deformations=do_deformations)
+                do_deformations=do_deformations, dtype=reconstruction_dtype)
 
             V += 1/len(dataset)*Vol.squeeze()
             tot_filter += 1/len(dataset)*Filter.squeeze()
             i += 1
 
-            if i % (len(current_data_loader) // 5) == 0:
+            if i % max(1, len(current_data_loader) // 5) == 0:
 
-                try:
-                    VV = V[:, :, :] * rec_mask
-                except:
-                    VV = V[:, :, :]
+                VV = V[:, :, :] * rec_mask
                 VV = torch.fft.fftn(torch.fft.fftshift(
                     VV, dim=[-1, -2, -3]), dim=[-1, -2, -3])
 
                 VV2 = torch.fft.fftshift(torch.real(
-                    torch.fft.ifftn(VV / torch.maximum(tot_filter,
-                                                       lam_thres * torch.ones_like(
-                                                           tot_filter)),
+                    torch.fft.ifftn(divide_real(VV, torch.maximum(tot_filter, lam_thres * torch.ones_like(tot_filter))),
                                     dim=[-1, -2, -3])), dim=[-1, -2, -3])
                 nr += 20
                 mrcfile.write(
@@ -306,15 +307,11 @@ def deformable_backprojection(
                     voxel_size=decoder_half1.ang_pix,
                     overwrite=True,
                 )
-        try:
-            V = V * rec_mask
-        except:
-            V = V
+        V = V * rec_mask
         V = torch.fft.fftn(torch.fft.fftshift(
             V, dim=[-1, -2, -3]), dim=[-1, -2, -3])
         V = torch.fft.fftshift(torch.real(torch.fft.ifftn(
-            V / torch.maximum(tot_filter, lam_thres *
-                              torch.ones_like(tot_filter)),
+            divide_real(V, torch.maximum(tot_filter, lam_thres * torch.ones_like(tot_filter))),
             dim=[-1, -2, -3])), dim=[-1, -2, -3])
 
         mrcfile.write(
@@ -336,19 +333,19 @@ def deformable_backprojection(
         current_data_loader = DataLoader(
             dataset=current_data,
             batch_size=backprojection_batch_size,
-            num_workers=4,
+            num_workers=data_loader_threads,
             shuffle=False,
             pin_memory=False,
-            drop_last=True
+            drop_last=False
         )
         nr = 0
         for batch_ndx, sample in enumerate(tqdm(current_data_loader, file=sys.stdout)):
             abort_if_relion_abort(output_directory)
-            r, y, ctf = sample["rotation"].to(torch.float16), sample["image"].to(torch.float16), sample[
+            r, y, ctf = sample["rotation"].to(dtype=reconstruction_dtype), sample["image"].to(dtype=reconstruction_dtype), sample[
                 "ctf"]
             idx = sample['idx']
 
-            z_image = latent_space[idx].to(torch.float16)
+            z_image = latent_space[idx].to(dtype=reconstruction_dtype)
 
             Vol, Filter = backproject_single_image(
                 z_image=z_image,
@@ -363,24 +360,19 @@ def deformable_backprojection(
                 ctf=ctf,
                 data_preprocessor=data_preprocessor,
                 use_ctf=True,
-                do_deformations=do_deformations)
+                do_deformations=do_deformations, dtype=reconstruction_dtype)
 
             V += 1/len(dataset)*Vol.squeeze()
             tot_filter += 1/len(dataset)*Filter.squeeze()
             i += 1
 
-            if i % (len(current_data_loader) // 5) == 0:
+            if i % max(1, len(current_data_loader) // 5) == 0:
 
-                try:
-                    VV = V[:, :, :] * rec_mask
-                except:
-                    VV = V[:, :, :]
+                VV = V[:, :, :] * rec_mask
                 VV = torch.fft.fftn(torch.fft.fftshift(
                     VV, dim=[-1, -2, -3]), dim=[-1, -2, -3])
                 VV2 = torch.fft.fftshift(torch.real(
-                    torch.fft.ifftn(VV / torch.maximum(tot_filter,
-                                                       lam_thres * torch.ones_like(
-                                                           tot_filter)),
+                    torch.fft.ifftn(divide_real(VV, torch.maximum(tot_filter, lam_thres * torch.ones_like(tot_filter))),
                                     dim=[-1, -2, -3])), dim=[-1, -2, -3])
                 nr += 20
                 mrcfile.write(
@@ -391,15 +383,11 @@ def deformable_backprojection(
                     overwrite=True,
                 )
 
-        try:
-            V = V * rec_mask
-        except:
-            V = V
+        V = V * rec_mask
         V = torch.fft.fftn(torch.fft.fftshift(
             V, dim=[-1, -2, -3]), dim=[-1, -2, -3])
         V = torch.fft.fftshift(torch.real(torch.fft.ifftn(
-            V / torch.maximum(tot_filter, lam_thres *
-                              torch.ones_like(tot_filter)),
+            divide_real(V, torch.maximum(tot_filter, lam_thres * torch.ones_like(tot_filter))),
             dim=[-1, -2, -3])), dim=[-1, -2, -3])
 
         with mrcfile.new(backprojection_directory / 'map_half2.mrc', overwrite=True) as mrc:
@@ -414,6 +402,7 @@ def deformable_backprojection(
             map_h2 = torch.tensor(mrc.data).to(device)
 
         fsc, res = FSC(map_h1, map_h2)
+        torch.save({'fsc': fsc.cpu(), 'resolution': res.cpu()}, backprojection_directory / 'fsc.pth')
         end_ind = torch.round(torch.tensor(map_h1.shape[-1] / 2)).long()
         plt.figure(figsize=(10, 10))
         plt.rcParams['axes.xmargin'] = 0
@@ -433,3 +422,4 @@ def deformable_backprojection(
         if is_relion_abort(output_directory) == False:
             write_relion_job_exit_status(
                 output_directory, 'FAILURE', pipeline_control)
+        raise

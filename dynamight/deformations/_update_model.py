@@ -12,6 +12,7 @@ from torch.utils.data import DataLoader, Subset
 from ..models.encoder import HetEncoder
 from ..models.decoder import DisplacementDecoder
 from ..data.handlers.particle_image_preprocessor import ParticleImagePreprocessor
+from .checkpoint_rng import randn_like
 
 
 def update_model_positions(
@@ -24,6 +25,7 @@ def update_model_positions(
     indices,
     consensus_update_pooled_particles,
     batch_size: int = 100,
+    n_workers: int = 4,
 ):
 
     sub_data = torch.utils.data.Subset(dataset, indices)
@@ -31,7 +33,7 @@ def update_model_positions(
     data_loader_sub = DataLoader(
         dataset=sub_data,
         batch_size=batch_size,
-        num_workers=4,
+        num_workers=n_workers,
         shuffle=False,
         pin_memory=False
     )
@@ -67,7 +69,7 @@ def update_model_positions(
             mu, logsigma = encoder(y_in, ctf)
             #mu, logsigma, denois1, out1, target1 = encoder(y_in, ctf)
 
-            z = mu + torch.exp(0.5 * logsigma) * torch.randn_like(mu)
+            z = mu + torch.exp(0.5 * logsigma) * randn_like(mu)
             z_in = z
             Proj, new_points, deformed_points = decoder(
                 z_in,
@@ -77,7 +79,9 @@ def update_model_positions(
             new_positions += torch.sum(new_points, 0).detach()
         new_positions /= consensus_update_pooled_particles
         if decoder.warmup == False and decoder.mask != None:
-            combined_pos = decoder.model_positions
+            # This function computes a proposal; callers decide when to commit it.
+            # Masked assignment must not mutate the live consensus as a side effect.
+            combined_pos = decoder.model_positions.detach().clone()
             combined_pos[decoder.active_indices, :] = new_positions
             new_positions = combined_pos
 

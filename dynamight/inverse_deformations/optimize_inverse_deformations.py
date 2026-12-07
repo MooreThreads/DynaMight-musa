@@ -6,6 +6,8 @@ from torch.utils.data import DataLoader
 from typer import Option
 import os
 import sys
+from ..musa_device import resolve_device
+from ..checkpoint_data import reconstruction_half_indices, bind_model, load_checkpoint_cpu
 
 from ..data.handlers.particle_image_preprocessor import \
     ParticleImagePreprocessor
@@ -33,9 +35,16 @@ def optimize_inverse_deformations(
     mask_soft_edge_width: int = Option(20),
     data_loader_threads: int = Option(4),
     save_deformations: bool = Option(False),
-    pipeline_control=None
+    pipeline_control=None,
+    device: Optional[str] = None,
+    seed: Optional[int] = None,
+    n_threads: int = 4
 ):
     try:
+        device = resolve_device(device, gpu_id)
+        if n_epochs < 1 or data_loader_threads < 0 or n_threads < 1:
+            raise ValueError('DYNAMIGHT_INVALID_TRAINING_OPTIONS')
+        torch.set_num_threads(n_threads)
         backward_deformations_directory = output_directory / 'inverse_deformations'
         backward_deformations_directory.mkdir(exist_ok=True, parents=True)
         forward_deformations_directory = output_directory / \
@@ -43,11 +52,16 @@ def optimize_inverse_deformations(
         if not forward_deformations_directory.exists():
             raise NotADirectoryError(
                 f'{forward_deformations_directory} does not exist. Please run dynamight optimize-deformations or use a checkpoint file')
-        device = 'cuda:' + str(gpu_id)
+        if seed is not None:
+            torch.manual_seed(seed)
+            np.random.seed(seed)
+            if device.type == 'musa':
+                torch.musa.manual_seed_all(seed)
+        print(f'Resolved inverse device: {device}')
         if checkpoint_file is None:
             checkpoint_file = forward_deformations_directory / 'checkpoint_final.pth'
 
-        checkpoint = torch.load(checkpoint_file, map_location=device, weights_only=False)
+        checkpoint = load_checkpoint_cpu(checkpoint_file)
 
         if refinement_star_file == None:
             refinement_star_file = checkpoint['refinement_directory']
@@ -91,6 +105,11 @@ def optimize_inverse_deformations(
         encoder_half1.to(device)
         encoder_half2.to(device)
 
+        encoder_half1 = bind_model(encoder_half1, device)
+        encoder_half2 = bind_model(encoder_half2, device)
+        poses = poses.to(device)
+        if batch_size < 2:
+            raise ValueError('DYNAMIGHT_INVALID_BATCH_SIZE')
         latent_dim = encoder_half1.latent_dim
 
         relion_dataset = RelionDataset(
@@ -106,17 +125,7 @@ def optimize_inverse_deformations(
         if preload_images:
             particle_dataset.preload_images()
 
-        inds_half1 = checkpoint['indices_half1'].cpu().numpy()
-
-        try:
-            inds_val = checkpoint['indices_val'].cpu().numpy()
-            inds_half1 = np.concatenate(
-                [inds_half1, inds_val[:inds_val.shape[0]//2]])
-        except:
-            print('no validation set given')
-
-        inds_half2 = list(set(range(len(particle_dataset))) -
-                          set(list(inds_half1)))
+        inds_half1, inds_half2 = reconstruction_half_indices(checkpoint, len(particle_dataset))
 
         dataset_half1 = torch.utils.data.Subset(particle_dataset, inds_half1)
         dataset_half2 = torch.utils.data.Subset(particle_dataset, inds_half2)
@@ -126,14 +135,14 @@ def optimize_inverse_deformations(
             batch_size=batch_size,
             num_workers=data_loader_threads,
             shuffle=True,
-            pin_memory=True
+            pin_memory=device.type == 'cuda'
         )
         data_loader_half2 = DataLoader(
             dataset=dataset_half2,
             batch_size=batch_size,
             num_workers=data_loader_threads,
             shuffle=True,
-            pin_memory=True
+            pin_memory=device.type == 'cuda'
         )
 
         batch = next(iter(data_loader_half1))
@@ -144,12 +153,17 @@ def optimize_inverse_deformations(
             circular_mask_thickness=mask_soft_edge_width / ang_pix
         )
 
+        n_points = int(decoder_half1.model_positions.shape[0])
+        if seed is not None:
+            # Keep CPU parameter initialization independent of checkpoint backend
+            # registration and other optional imports.
+            torch.manual_seed(seed)
         inv_half1 = InverseDisplacementDecoder(device, latent_dim, n_points, 6, 96,
                                                LinearBlock, 6, box_size).to(device)
         inv_half2 = InverseDisplacementDecoder(device, latent_dim, n_points, 6, 96,
                                                LinearBlock, 6, box_size).to(device)
-        inv_half1_params = inv_half1.parameters()
-        inv_half2_params = inv_half2.parameters()
+        inv_half1_params = list(inv_half1.parameters())
+        inv_half2_params = list(inv_half2.parameters())
         inv_half1_params = add_weight_decay_to_named_parameters(
             inv_half1, weight_decay=0.0001)
         inv_half2_params = add_weight_decay_to_named_parameters(
@@ -236,7 +250,13 @@ def optimize_inverse_deformations(
 
         checkpoint = {'inv_half1': inv_half1, 'inv_half2': inv_half2,
                       'inv_half1_state_dict': inv_half1.state_dict(),
-                      'inv_half2_state_dict': inv_half2.state_dict()}
+                      'inv_half2_state_dict': inv_half2.state_dict(),
+                      'optimizer_half1': inv_half1_optimizer.state_dict(),
+                      'optimizer_half2': inv_half2_optimizer.state_dict(),
+                      'epochs_completed': N_inv, 'device': str(device), 'seed': seed,
+                      'indices_half1': inds_half1, 'indices_half2': inds_half2,
+                      'loss_history_half1': loss_list_half1,
+                      'loss_history_half2': loss_list_half2}
         torch.save(checkpoint, str(output_directory) +
                    '/inverse_deformations/inv_chkpt.pth')
 
@@ -247,3 +267,4 @@ def optimize_inverse_deformations(
         if is_relion_abort(output_directory) == False:
             write_relion_job_exit_status(
                 output_directory, 'FAILURE', pipeline_control)
+        raise

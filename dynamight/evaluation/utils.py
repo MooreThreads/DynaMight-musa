@@ -1,6 +1,5 @@
 import torch
 import numpy as np
-from tsnecuda import TSNE
 from sklearn.decomposition import PCA, FastICA
 import torch.nn.functional as F
 from tqdm import tqdm
@@ -10,12 +9,24 @@ import matplotlib.pyplot as plt
 from torch.utils.data import TensorDataset, DataLoader
 
 
+def _amplitude_colors(amplitudes):
+    # CPU detach().cpu() can alias model storage. Color normalization must
+    # leave the model unchanged, and a constant amplitude has no contrast.
+    values = amplitudes[0].detach().cpu().clone()
+    values -= torch.min(values)
+    span = torch.max(values)
+    if span > 0:
+        values /= span
+    return values
+
+
 def compute_dimensionality_reduction(
         latent_space: torch.Tensor, method: str
 ) -> np.array:
     # latent_space = (latent_space-torch.mean(latent_space, 1)) / \
     #    torch.std(latent_space, 1)
     if method == 'TSNE':
+        from tsnecuda import TSNE
         embedded_latent_space = TSNE(perplexity=1000.0, num_neighbors=1000,
                                      device=0).fit_transform(latent_space.cpu())
     elif method == 'UMAP':
@@ -138,11 +149,7 @@ def compute_latent_space_and_colors(
     consensus_color = consensus_positions/max_position.cpu().numpy()
     consensus_color = np.mean((consensus_color+1)/4+0.5, -1)
 
-    amps = decoder.amp.detach().cpu()
-    amps = amps[0]
-    print(torch.min(amps), torch.max(amps))
-    amps -= torch.min(amps)
-    amps /= torch.max(amps)
+    amps = _amplitude_colors(decoder.amp)
     widths = torch.nn.functional.softmax(decoder.ampvar, 0)[0].detach().cpu()
 
     cluster_colors = torch.zeros_like(amps)

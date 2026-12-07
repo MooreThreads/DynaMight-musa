@@ -12,6 +12,7 @@ import numpy as np
 import torch.nn as nn
 import torch.nn.functional as F
 import mrcfile
+from ..musa_math import multiply, sum_complex, square_complex
 from ..utils.utils_new import field2bild
 
 
@@ -277,7 +278,7 @@ def backproject_images_from_tile(
                 device), ctf.to(device)
             if use_ctf:
                 y = torch.fft.fft2(y_in, dim=[-1, -2])
-                y = y * ctfs
+                y = multiply(y, ctfs)
                 yr = torch.real(
                     torch.fft.ifft2(y, dim=[-1, -2])).unsqueeze(1)
             else:
@@ -338,7 +339,8 @@ def backproject_single_image(
         ctf: torch.Tensor,
         data_preprocessor,
         use_ctf=True,
-        do_deformations=True
+        do_deformations=True,
+        dtype=torch.float16
 ):
 
     device = decoder.device
@@ -349,10 +351,10 @@ def backproject_single_image(
             #z_image = torch.stack(2*[z_image], 0).to(device)
             z_image = z_image.to(device)
             bs = z_image.shape[0]
-            tile_deformation = inverse_model(z_image.to(torch.float16), torch.stack(
-                bs * [grid.to(device)], 0).to(torch.float16))
+            tile_deformation = inverse_model(z_image.to(dtype=dtype), torch.stack(
+                bs * [grid.to(device)], 0).to(dtype=dtype))
             disp = interpolate_field.compute_field(
-                tile_deformation).to(torch.float16)
+                tile_deformation).to(dtype=dtype)
             # disp0 = disp[0, ...]
             # disp1 = disp[1, ...]
             # disp2 = disp[2, ...]
@@ -379,7 +381,7 @@ def backproject_single_image(
 
         if use_ctf:
             y = torch.fft.fft2(y_in, dim=[-1, -2])
-            y = y * ctfs
+            y = multiply(y, ctfs)
             yr = torch.real(
                 torch.fft.ifft2(y, dim=[-1, -2])).unsqueeze(1)
         else:
@@ -393,8 +395,8 @@ def backproject_single_image(
                                                   stride=2,
                                                   padding=1)
 
-        yr = yr.to(torch.float16)
-        ctfr2_lc = ctfr2_lc.to(torch.float16)
+        yr = yr.to(dtype=dtype)
+        ctfr2_lc = ctfr2_lc.to(dtype=dtype)
 
         # ctfr2_lc = torch.fft.fftshift(torch.real(
         #     torch.fft.ifft2(
@@ -413,8 +415,8 @@ def backproject_single_image(
 
         CTFy = CTFy[:, :-1, :-1, :-1]
         CTFy = torch.real(
-            torch.sum(torch.fft.fftn(torch.fft.fftshift(CTFy.float(), dim=[-1, -2, -3]),
-                                     dim=[-1, -2, -3]) ** 2,
+            sum_complex(square_complex(torch.fft.fftn(torch.fft.fftshift(CTFy.float(), dim=[-1, -2, -3]),
+                                      dim=[-1, -2, -3])),
                       0).squeeze())
 
         Vy = yr.expand(batch_size, box_size, box_size, box_size)
